@@ -24,6 +24,15 @@ from bot.services.crypto import mask_key
 from bot.services.llm import LLMError, LLMService, normalize_base_url
 
 PICKER_PAGE = 10
+API_FORMATS = (("chat_completions", "Chat Completions"), ("responses", "Responses"), ("anthropic_messages", "Anthropic Messages"))
+
+
+def _format_keyboard(provider_id: int = 0) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[_btn(label, action="fmt", id=provider_id, i=i)] for i, (_, label) in enumerate(API_FORMATS)])
+
+
+def _format_label(value: str) -> str:
+    return next((label for key, label in API_FORMATS if key == value), value)
 NAME_MAX = 32
 # These mean the endpoint itself is unusable; anything else means it merely
 # doesn't implement GET /models.
@@ -33,6 +42,7 @@ CANCEL_HINT = "\n\n发送 /cancel 取消。"
 
 
 class ProviderForm(StatesGroup):
+    format = State()
     name = State()
     base_url = State()
     api_key = State()
@@ -116,6 +126,7 @@ async def render_detail(repo: Repo, provider_id: int) -> tuple[str, InlineKeyboa
     text = (
         f"🔌 <b>{html.escape(provider.name)}</b>{current}\n\n"
         f"Base URL：{html.escape(provider.base_url)}\n"
+        f"接口格式：{_format_label(await repo.provider_format(provider_id))}\n"
         f"API Key：{_masked(repo, provider)}\n"
         f"已启用模型（{len(models)}）：{shown}"
     )
@@ -123,6 +134,7 @@ async def render_detail(repo: Repo, provider_id: int) -> tuple[str, InlineKeyboa
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [_btn("🧩 管理模型", action="models", id=pid), _btn("🩺 测试连接", action="test", id=pid)],
+            [_btn("🔄 接口格式", action="format", id=pid)],
             [_btn("✏️ 改名称", action="rename", id=pid), _btn("🔗 改 URL", action="url", id=pid),
              _btn("🔑 改 Key", action="key", id=pid)],
             [_btn("🗑 删除", action="del", id=pid), _btn("« 返回列表", action="list")],
@@ -163,7 +175,7 @@ async def _open_picker(
         return
     if fetched is None:
         try:
-            fetched = await llm.list_models(provider.base_url, repo.provider_key(provider))
+            fetched = await llm.list_models(provider.base_url, repo.provider_key(provider), await repo.provider_format(provider.id))
         except LLMError as err:
             fetched, note = [], f"⚠️ 获取模型列表失败：{err.user_message}"
     enabled = [m.name for m in await repo.list_models(provider_id)]
@@ -221,9 +233,31 @@ async def on_provider_button(
         await _show_detail(query, repo, pid)
     elif action == "add":
         await state.clear()
-        await state.set_state(ProviderForm.name)
+        await state.set_state(ProviderForm.format)
         if message:
-            await message.answer("➕ 添加接入配置（1/3）\n请输入名称，例如 <code>DeepSeek</code>。" + CANCEL_HINT)
+            await message.answer("➕ 添加接入配置：请选择接口格式。" + CANCEL_HINT, reply_markup=_format_keyboard())
+    elif action == "format":
+        if await repo.get_provider(pid) is None:
+            await _show(query, *await render_list(repo))
+        else:
+            await _show(query, "请选择此接入配置的接口格式：", _format_keyboard(pid))
+    elif action == "fmt":
+        if not 0 <= callback_data.i < len(API_FORMATS):
+            notice, alert = "无效的接口格式。", True
+        elif pid:
+            if await repo.get_provider(pid) is None:
+                notice, alert = "接入配置已不存在。", True
+            else:
+                await repo.set_provider_format(pid, API_FORMATS[callback_data.i][0])
+                await _show_detail(query, repo, pid)
+                notice = "接口格式已更新"
+        elif await state.get_state() != ProviderForm.format.state:
+            notice, alert = "表单已过期，请重新添加。", True
+        else:
+            await state.update_data(form={"api_format": API_FORMATS[callback_data.i][0]})
+            await state.set_state(ProviderForm.name)
+            if message:
+                await message.answer("➕ 添加接入配置（1/3）\n请输入名称，例如 <code>DeepSeek</code>。" + CANCEL_HINT)
     elif action in ("rename", "url", "key"):
         provider = await repo.get_provider(pid)
         if provider is None:
@@ -272,7 +306,7 @@ async def on_provider_button(
         if not form or "api_key" not in form:
             notice, alert = "表单已过期，请重新添加。", True
         else:
-            provider = await repo.add_provider(form["name"], form["base_url"], form["api_key"])
+            provider = await repo.add_provider(form["name"], form["base_url"], form["api_key"], form["api_format"])
             await state.clear()
             await state.set_state(ProviderForm.manual_models)
             await state.update_data(picker={"pid": provider.id, "names": [], "filter": "", "note": ""})
@@ -340,7 +374,7 @@ async def _test_provider(repo: Repo, llm: LLMService, provider_id: int) -> str:
         return "该接入配置已不存在。"
     key = repo.provider_key(provider)
     try:
-        names = await llm.list_models(provider.base_url, key)
+        names = await llm.list_models(provider.base_url, key, await repo.provider_format(provider.id))
         return f"✅ 连接正常，可获取 {len(names)} 个模型。"
     except LLMError as err:
         if err.kind in _FATAL_KINDS:
@@ -350,7 +384,7 @@ async def _test_provider(repo: Repo, llm: LLMService, provider_id: int) -> str:
     if not models:
         return "⚠️ 该服务不提供模型列表，且尚未启用模型，无法测试。"
     try:
-        await llm.probe(provider.base_url, key, models[0].name)
+        await llm.probe(provider.base_url, key, models[0].name, await repo.provider_format(provider.id))
         return f"✅ 连接正常（{models[0].name} 可用）。"
     except LLMError as err:
         return f"❌ {models[0].name}：{err.user_message}"
@@ -374,7 +408,9 @@ async def on_name(message: Message, state: FSMContext, repo: Repo) -> None:
     if await repo.provider_name_taken(name):
         await message.reply("已有同名的接入配置，请换一个名称。")
         return
-    await state.update_data(form={"name": name})
+    form = (await state.get_data()).get("form", {})
+    form["name"] = name
+    await state.update_data(form=form)
     await state.set_state(ProviderForm.base_url)
     await message.answer(
         "➕ 添加接入配置（2/3）\n请输入 Base URL，例如 <code>https://api.deepseek.com</code>\n"
@@ -414,7 +450,7 @@ async def on_api_key(message: Message, state: FSMContext, repo: Repo, llm: LLMSe
 async def _finish_add(message: Message, state: FSMContext, form: dict, repo: Repo, llm: LLMService) -> None:
     status = await message.answer("⏳ 正在测试连接…")
     try:
-        names = await llm.list_models(form["base_url"], form["api_key"])
+        names = await llm.list_models(form["base_url"], form["api_key"], form["api_format"])
         note = ""
     except LLMError as err:
         if err.kind in _FATAL_KINDS:
@@ -432,7 +468,7 @@ async def _finish_add(message: Message, state: FSMContext, form: dict, repo: Rep
         await status.edit_text("已有同名的接入配置，请重新添加。")
         await state.clear()
         return
-    provider = await repo.add_provider(form["name"], form["base_url"], form["api_key"])
+    provider = await repo.add_provider(form["name"], form["base_url"], form["api_key"], form["api_format"])
     await state.clear()
     found = f"发现 {len(names)} 个模型，请选择要启用的：" if names else ""
     await status.edit_text(f"✅ 已保存 <b>{html.escape(provider.name)}</b>。{found}")

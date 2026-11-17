@@ -15,7 +15,7 @@ import time
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import InlineKeyboardMarkup, Message, ReplyParameters
 
 from bot.services.render import md_to_html, split_markdown
@@ -80,6 +80,24 @@ class StreamResponder:
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(exc.retry_after)
         await self._sync(text, final=True)
+
+    async def discard(self) -> None:
+        """Remove editable previews after the final reply was sent as media.
+
+        Drafts are not normal messages and need no deletion. Keep any message
+        Telegram refuses to delete tracked as part of this reply.
+        """
+        remaining_messages = []
+        remaining_shown = []
+        for msg, shown in zip(self.messages, self._shown):
+            try:
+                await msg.delete()
+            except TelegramAPIError:
+                log.warning("could not remove streamed preview in chat %s", self.chat_id, exc_info=True)
+                remaining_messages.append(msg)
+                remaining_shown.append(shown)
+        self.messages = remaining_messages
+        self._shown = remaining_shown
 
     async def _sync(self, text: str, final: bool) -> None:
         pieces = [p for p in split_markdown(text) if p.strip()]

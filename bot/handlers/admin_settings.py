@@ -41,6 +41,7 @@ SPECS = [
     Spec("access_mode", "访问模式", "choice", choices={"whitelist": "仅白名单", "open": "对所有人开放"}),
     Spec("allow_whitelisted_user_in_any_group", "白名单用户可在未授权群使用", "bool"),
     Spec("leave_unauthorized_groups", "被陌生人拉进群时自动退群", "bool"),
+    Spec("chat_image_output", "聊天模型图片输出", "bool", hint="开启后请求 image 和 text 输出，适用于支持 modalities 的聊天模型；关闭后仍可接收聊天返回的图片。"),
 ]
 _DEFAULTS = BotSettings()
 
@@ -49,7 +50,7 @@ class SettingsForm(StatesGroup):
     value = State()
 
 
-class SetCb(CallbackData, prefix="set"):
+class SetCb(CallbackData, prefix="set2"):
     action: str  # menu | open | multi | reset | cancel
     i: int = 0
     value: str = ""

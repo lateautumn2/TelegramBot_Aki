@@ -97,12 +97,12 @@ class FakeLLM:
                 await self.gate.wait()
             yield word + " "
 
-    async def list_models(self, base_url, api_key):
+    async def list_models(self, base_url, api_key, api_format="chat_completions"):
         if isinstance(self.models, LLMError):
             raise self.models
         return list(self.models)
 
-    async def probe(self, base_url, api_key, model):
+    async def probe(self, base_url, api_key, model, api_format="chat_completions"):
         self.probes.append((base_url, api_key, model))
         if self.probe_error:
             raise self.probe_error

@@ -1,9 +1,9 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import delete, update
 
-from bot.db.models import ChatSession, utcnow
+from bot.db.models import ChatSession, Setting, utcnow
 from bot.db.repo import Repo
 from bot.services.crypto import SecretBox
 
@@ -42,6 +42,19 @@ async def test_active_model_decrypts_and_falls_back(repo):
     await repo.set_setting("current_model_id", 9999)  # dangling id
     assert (await repo.get_active_model()).model == "m1"
     assert m1.id != m2.id
+
+
+async def test_legacy_format_migration_and_override(repo):
+    old = await repo.add_provider("old", "https://x.com/v1", "key")
+    await repo.add_model(old.id, "model")
+    async with repo.engine.begin() as conn:
+        await conn.execute(delete(Setting).where(Setting.key == f"_provider_format:{old.id}"))
+        await conn.execute(Setting.__table__.insert().values(key="cpa_image_generation", value_json="true"))
+    assert (await repo.get_active_model()).api_format == "responses"
+    new = await repo.add_provider("new", "https://x.com/v1", "key", "anthropic_messages")
+    assert await repo.provider_format(new.id) == "anthropic_messages"
+    await repo.set_provider_format(old.id, "chat_completions")
+    assert (await repo.get_active_model()).api_format == "chat_completions"
 
 
 async def test_history_order_limit_and_new_session(repo):

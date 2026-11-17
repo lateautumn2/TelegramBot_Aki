@@ -13,6 +13,7 @@ class BotSettings:
     session_timeout_min: int = 60
     stream: bool = True
     request_timeout_s: int = 120
+    chat_image_output: bool = False  # Request image+text modalities from compatible chat gateways.
     current_model_id: int | None = None
 
     # "whitelist": only listed users/groups; "open": anyone may chat.

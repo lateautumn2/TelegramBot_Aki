@@ -45,6 +45,7 @@ async def default_provider(h: Harness):
 async def add_provider_steps(h: Harness, name="New One", url="https://new.example.com", key="sk-new-secret-abcdef"):
     await h.send(OWNER, "/provider")
     await h.click(OWNER, buttons(h)["➕ 添加"])
+    await h.click(OWNER, buttons(h)["Chat Completions"])
     await h.send(OWNER, name)
     await h.send(OWNER, url)
     return await h.send(OWNER, key)
@@ -94,12 +95,25 @@ async def test_model_menu_without_models(h):
 # ---- /provider: add ----
 
 
+async def test_edit_provider_format(h):
+    provider, _ = await default_provider(h)
+    await h.send(OWNER, "/provider")
+    await h.click(OWNER, ProvCb(action="view", id=provider.id).pack())
+    await h.click(OWNER, buttons(h)["🔄 接口格式"])
+    await h.click(OWNER, buttons(h)["Anthropic Messages"])
+    assert await h.repo.provider_format(provider.id) == "anthropic_messages"
+    assert (await h.repo.get_active_model()).api_format == "anthropic_messages"
+    assert "Anthropic Messages" in screen(h).text
+
+
 async def test_add_provider_happy_path(h):
     await h.send(OWNER, "/provider")
     listing = screen(h).text
     assert "default" in listing and "sk-t****7890" in listing and API_KEY not in listing
 
     await h.click(OWNER, buttons(h)["➕ 添加"])
+    assert {"Chat Completions", "Responses", "Anthropic Messages"} <= set(buttons(h))
+    await h.click(OWNER, buttons(h)["Responses"])
     assert "请输入名称" in h.last_text()
     await h.send(OWNER, "DEFAULT")
     assert "同名" in h.last_text()
@@ -116,6 +130,7 @@ async def test_add_provider_happy_path(h):
     assert (new.name, new.base_url, h.repo.provider_key(new)) == ("New One", "https://new.example.com/v1",
                                                                    "sk-new-secret-abcdef")
     assert models == []
+    assert await h.repo.provider_format(new.id) == "responses"
 
     # Picker: nothing enabled yet; tick one model, then finish.
     assert "⬜ gpt-x" in buttons(h)

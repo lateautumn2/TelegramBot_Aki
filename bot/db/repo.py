@@ -28,6 +28,7 @@ class ActiveModel:
     provider_name: str
     base_url: str
     api_key: str
+    api_format: str = "chat_completions"
 
 
 class Repo:
@@ -105,11 +106,35 @@ class Repo:
         async with self._sessions() as s:
             return await s.scalar(select(func.count()).select_from(Provider)) or 0
 
-    async def add_provider(self, name: str, base_url: str, api_key: str) -> Provider:
+    async def add_provider(self, name: str, base_url: str, api_key: str, api_format: str = "chat_completions") -> Provider:
+        if api_format not in {"chat_completions", "responses", "anthropic_messages"}:
+            raise ValueError("invalid API format")
         async with self._sessions.begin() as s:
             provider = Provider(name=name, base_url=base_url, api_key_enc=self._secrets.encrypt(api_key))
             s.add(provider)
+            await s.flush()
+            s.add(Setting(key=f"_provider_format:{provider.id}", value_json=json.dumps(api_format)))
         return provider
+
+    async def provider_format(self, provider_id: int) -> str:
+        async with self._sessions() as s:
+            row = await s.get(Setting, f"_provider_format:{provider_id}")
+            if row:
+                value = json.loads(row.value_json)
+                if value in {"chat_completions", "responses", "anthropic_messages"}:
+                    return value
+            # Existing databases used a global CPA switch. Preserve its effective
+            # routing until each existing provider is explicitly assigned a format.
+            legacy = await s.get(Setting, "cpa_image_generation")
+            return "responses" if legacy and json.loads(legacy.value_json) is True else "chat_completions"
+
+    async def set_provider_format(self, provider_id: int, api_format: str) -> None:
+        if api_format not in {"chat_completions", "responses", "anthropic_messages"}:
+            raise ValueError("invalid API format")
+        async with self._sessions.begin() as s:
+            if await s.get(Provider, provider_id) is None:
+                raise KeyError(provider_id)
+            await s.merge(Setting(key=f"_provider_format:{provider_id}", value_json=json.dumps(api_format)))
 
     async def add_model(self, provider_id: int, name: str) -> Model:
         """Enable a model for a provider; returns the existing row if already enabled."""
@@ -175,6 +200,7 @@ class Repo:
 
     async def delete_provider(self, provider_id: int) -> None:
         async with self._sessions.begin() as s:
+            await s.execute(delete(Setting).where(Setting.key == f"_provider_format:{provider_id}"))
             await s.execute(delete(Provider).where(Provider.id == provider_id))
 
     async def get_active_model(self) -> ActiveModel | None:
@@ -199,6 +225,7 @@ class Repo:
             model=model.name,
             provider_id=provider.id,
             provider_name=provider.name,
+            api_format=await self.provider_format(provider.id),
             base_url=provider.base_url,
             api_key=self._secrets.decrypt(provider.api_key_enc),
         )

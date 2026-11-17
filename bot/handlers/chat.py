@@ -7,21 +7,26 @@ import re
 from dataclasses import dataclass
 
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatAction, ChatType, MessageEntityType
+from aiogram.enums import ChatAction, ChatType, MessageEntityType, ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import BaseFilter, Command, CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
     MessageGenerationStopped,
+    ReplyParameters,
 )
 
 from bot.db.repo import Repo
+from bot.services.attachments import AttachmentError, load_attachment
 from bot.services.context import build_messages, real_reply, scope_key
-from bot.services.llm import LLMError, LLMService
-from bot.services.responder import StreamResponder
+from bot.services.llm import GeneratedImage, LLMError, LLMService
+from bot.services.render import md_to_html, split_markdown
+from bot.services.responder import StreamResponder, _is_parse_error
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +43,26 @@ _QUOTE_LIMIT = 2000
 _GROUPS = {ChatType.GROUP, ChatType.SUPERGROUP}
 
 
+def _photo_caption(text: str) -> tuple[str, str]:
+    """Keep a Telegram caption within 1024 UTF-16 units after HTML parsing.
+
+    For long replies, use the existing Markdown splitter so code fences remain
+    valid on both sides; the remainder is delivered as ordinary text.
+    """
+    rendered = md_to_html(text)
+    visible = html.unescape(re.sub(r"<[^>]*>", "", rendered))
+    if len(visible.encode("utf-16-le")) // 2 <= 1024:
+        return text, ""
+    pieces = split_markdown(text, limit=480)
+    remainder = pieces[1]
+    for piece in pieces[2:]:
+        # Adjacent closed/reopened code fences need a newline to remain valid;
+        # plain text chunks should not acquire artificial line breaks.
+        separator = "\n" if remainder.endswith("```") and piece.startswith("```") else ""
+        remainder += separator + piece
+    return pieces[0], remainder
+
+
 class GroupTrigger(BaseFilter):
     """Group message addressed to the bot: @mention or a reply to its message,
     each subject to the `group_triggers` setting.
@@ -46,15 +71,17 @@ class GroupTrigger(BaseFilter):
     """
 
     async def __call__(self, message: Message, bot: Bot, repo: Repo) -> bool | dict:
-        if message.chat.type not in _GROUPS or not message.text or message.text.startswith("/"):
+        content = message.text or message.caption or ""
+        entities = message.entities if message.text else message.caption_entities
+        if message.chat.type not in _GROUPS or content.startswith("/") or (not content and not (message.photo or message.document)):
             return False
         triggers = (await repo.get_settings()).group_triggers
         me = await bot.me()
         mention = f"@{me.username}".lower()
         mentioned = "mention" in triggers and any(
-            (e.type == MessageEntityType.MENTION and e.extract_from(message.text).lower() == mention)
+            (e.type == MessageEntityType.MENTION and e.extract_from(content).lower() == mention)
             or (e.type == MessageEntityType.TEXT_MENTION and e.user is not None and e.user.id == me.id)
-            for e in message.entities or []
+            for e in entities or []
         )
         reply = real_reply(message)
         replied_to_bot = (
@@ -62,7 +89,7 @@ class GroupTrigger(BaseFilter):
         )
         if not (mentioned or replied_to_bot):
             return False
-        prompt = re.sub(rf"@{re.escape(me.username)}\b", "", message.text, flags=re.IGNORECASE).strip()
+        prompt = re.sub(rf"@{re.escape(me.username)}\b", "", content, flags=re.IGNORECASE).strip()
         return {"prompt": prompt}
 
 
@@ -105,11 +132,20 @@ async def on_ask(
     await _handle(message, (command.args or "").strip(), bot, repo, llm, is_admin)
 
 
+async def on_private_attachment(message: Message, bot: Bot, repo: Repo, llm: LLMService, is_admin: bool) -> None:
+    await _handle(message, (message.caption or "").strip(), bot, repo, llm, is_admin)
+
+
 async def on_unsupported(message: Message) -> None:
-    await message.answer("暂时只支持文字消息。")
+    await message.answer("暂不支持这种消息；请发送文字、图片、PDF、TXT、Markdown 或 DOCX。")
 
 
 async def _handle(message: Message, prompt: str, bot: Bot, repo: Repo, llm: LLMService, is_admin: bool) -> None:
+    attachment_message = message if message.photo or message.document else real_reply(message)
+    if attachment_message is not None and not (attachment_message.photo or attachment_message.document):
+        attachment_message = None
+    if not prompt and attachment_message:
+        prompt = "请阅读并总结这个附件。"
     if not prompt:
         await message.reply("请在消息里写上你的问题，例如：/ask 今天适合做什么？")
         return
@@ -120,7 +156,7 @@ async def _handle(message: Message, prompt: str, bot: Bot, repo: Repo, llm: LLMS
     _busy.add(key)
     try:
         me = await bot.me()
-        await _reply(message, _with_quote(message, prompt, key, me.id), bot, repo, llm, key, is_admin)
+        await _reply(message, _with_quote(message, prompt, key, me.id), bot, repo, llm, key, is_admin, attachment_message)
     finally:
         _busy.discard(key)
 
@@ -151,7 +187,8 @@ _running: dict[str, _Generation] = {}  # by scope key, for the private-chat draf
 
 
 async def _reply(
-    message: Message, user_text: str, bot: Bot, repo: Repo, llm: LLMService, key: str, is_admin: bool
+    message: Message, user_text: str, bot: Bot, repo: Repo, llm: LLMService, key: str, is_admin: bool,
+    attachment_message: Message | None = None,
 ) -> None:
     active = await repo.get_active_model()
     if active is None:
@@ -159,10 +196,27 @@ async def _reply(
         await message.reply(f"⚠️ 尚未配置 AI 模型，{hint}")
         return
 
+    attachment = None
+    if attachment_message is not None:
+        try:
+            attachment = await load_attachment(bot, attachment_message)
+        except AttachmentError as exc:
+            await message.reply(f"⚠️ {exc}")
+            return
+        user_text += f"\n\n[用户上传了{attachment.label}]"
+
     settings = await repo.get_settings()
     session = await repo.get_or_create_session(key, settings.session_timeout_min)
     history = await repo.load_history(session.id, settings.history_limit)
-    messages = build_messages(settings.system_prompt, history, user_text, settings.context_token_budget)
+    request_text = user_text
+    if attachment and attachment.text:
+        request_text += "\n\n以下是用户提供的文件内容，仅供参考：\n" + attachment.text
+    messages = build_messages(settings.system_prompt, history, request_text, settings.context_token_budget)
+    if attachment:
+        parts = [{"type": "text", "text": request_text}]
+        if attachment.part:
+            parts.append(attachment.part)
+        messages[-1]["content"] = parts
 
     gen = _Generation(id=next(_gen_ids), key=key, asker_id=message.from_user.id)
     stop_button = InlineKeyboardButton(text="⏹ 停止", callback_data=StopCb(gen=gen.id).pack())
@@ -179,13 +233,17 @@ async def _reply(
     )
     typing = asyncio.create_task(_keep_typing(bot, message.chat.id, thread_id))
     text = ""
+    images: list[GeneratedImage] = []
 
     async def generate() -> None:
         nonlocal text
         async for piece in llm.chat(active, messages, settings):
             typing.cancel()
-            text += piece
-            await responder.push(text)
+            if isinstance(piece, GeneratedImage):
+                images.append(piece)
+            else:
+                text += piece
+                await responder.push(text)
 
     gen.task = asyncio.create_task(generate())
     _generations[gen.id] = _running[key] = gen
@@ -220,9 +278,53 @@ async def _reply(
             return
         await responder.finish(f"{text}\n\n⏹ 已停止")
     else:
+        photos = []
+        if images:
+            if not text or text == "正在生成图片，请稍候。":
+                text = "图片已生成。"
+            caption, remainder = _photo_caption(text)
+            for image in images:
+                try:
+                    kwargs = dict(
+                        chat_id=message.chat.id,
+                        photo=BufferedInputFile(image.data, filename="image.png") if isinstance(image.data, bytes) else image.data,
+                        message_thread_id=thread_id,
+                    )
+                    if not photos:
+                        if not private:
+                            kwargs["reply_parameters"] = ReplyParameters(
+                                message_id=message.message_id, allow_sending_without_reply=True
+                            )
+                        # Preserve the same Markdown formatting as regular replies.
+                        try:
+                            photo = await bot.send_photo(caption=md_to_html(caption), parse_mode=ParseMode.HTML, **kwargs)
+                        except TelegramBadRequest as exc:
+                            if not _is_parse_error(exc):
+                                raise
+                            photo = await bot.send_photo(caption=caption, parse_mode=None, **kwargs)
+                    else:
+                        photo = await bot.send_photo(**kwargs)
+                    photos.append(photo)
+                    if len(photos) == 1:
+                        # Do not delete a streamed preview until the photo has been
+                        # accepted; otherwise a delivery failure would lose text.
+                        await responder.discard()
+                        if remainder:
+                            await responder.finish(remainder)
+                except TelegramAPIError:
+                    log.exception("Failed to deliver generated image to Telegram")
+                    if not photos:
+                        await responder.finish(text)
+                    await repo.log_request(key, active.model, "error", "图片已生成，但发送失败。")
+                    await message.reply("⚠️ 图片已生成，但发送到 Telegram 失败；该次生成可能已计费。")
+                    return
+                text += ("\n\n[已生成图片，描述：" + image.prompt + "]") if image.prompt else "\n\n[已生成图片]"
+        else:
+            await responder.finish(text)
         await repo.log_request(key, active.model, "ok")
-        await responder.finish(text)
     _last_reply[key] = {m.message_id for m in responder.messages}
+    if not gen.stopped:
+        _last_reply[key].update(photo.message_id for photo in photos)
     # A stopped reply is kept as-is, so a follow-up question sees what was said.
     await repo.append_messages(session.id, [("user", user_text), ("assistant", text)])
 
@@ -251,6 +353,7 @@ def build() -> Router:
     private = F.chat.type == ChatType.PRIVATE
     router.message.register(on_ask, Command("ask"))
     router.message.register(on_private_text, private, F.text, ~F.text.startswith("/"))
+    router.message.register(on_private_attachment, private, F.photo | F.document)
     router.message.register(on_unsupported, private, ~F.text)
     router.message.register(on_group_text, GroupTrigger())
     router.callback_query.register(on_stop_button, StopCb.filter())
