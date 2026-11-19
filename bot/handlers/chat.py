@@ -30,8 +30,16 @@ from bot.services.responder import StreamResponder, _is_parse_error
 
 log = logging.getLogger(__name__)
 
-# Scopes with a reply in progress; one request at a time per conversation.
-_busy: set[str] = set()
+# A scope retains its lock while either a reply or a waiter exists. asyncio.Lock
+# grants waiters in arrival order, and separate scopes can run independently.
+@dataclass
+class _ScopeQueue:
+    lock: asyncio.Lock
+    pending: int = 0
+
+
+_queues: dict[str, _ScopeQueue] = {}
+_MAX_WAITING_PER_SCOPE = 20
 # Telegram message ids of the latest bot reply per scope. Replying to one of
 # these continues the conversation as-is; replying to anything else quotes it.
 _last_reply: dict[str, set[int]] = {}
@@ -149,16 +157,37 @@ async def _handle(message: Message, prompt: str, bot: Bot, repo: Repo, llm: LLMS
     if not prompt:
         await message.reply("请在消息里写上你的问题，例如：/ask 今天适合做什么？")
         return
-    key = scope_key(message.chat, message.from_user)
-    if key in _busy:
-        await message.reply("⏳ 上一条消息还在生成中，请稍候。")
+    # Parse before quote insertion: only the actual sender can select a paid route.
+    match = re.match(r"^(画图|改图)\s*[：:]\s*", prompt)
+    image_prompt = prompt[match.end():].strip() if match else None
+    image_edit = bool(match and match.group(1) == "改图")
+    if match and not image_prompt:
+        await message.reply("请在「改图：」后填写修改描述。" if image_edit else "请在「画图：」后填写画面描述。")
         return
-    _busy.add(key)
+    if match and not image_edit and attachment_message:
+        await message.reply("独立画图不支持附件；编辑图片请使用「改图：修改描述」。")
+        return
+    if image_edit and attachment_message is None:
+        await message.reply("请附上一张图片，或回复一张图片并发送「改图：修改描述」。")
+        return
+    key = scope_key(message.chat, message.from_user)
+    queue = _queues.get(key)
+    if queue is None:
+        queue = _queues[key] = _ScopeQueue(lock=asyncio.Lock())
+    # pending includes the active request, so the remainder is the wait queue.
+    if queue.pending >= _MAX_WAITING_PER_SCOPE + 1:
+        await message.reply("⚠️ 待处理消息过多，请稍后再发送。")
+        return
+    queue.pending += 1
     try:
-        me = await bot.me()
-        await _reply(message, _with_quote(message, prompt, key, me.id), bot, repo, llm, key, is_admin, attachment_message)
+        async with queue.lock:
+            me = await bot.me()
+            user_text = prompt if image_prompt is not None else _with_quote(message, prompt, key, me.id)
+            await _reply(message, user_text, bot, repo, llm, key, is_admin, attachment_message, image_prompt=image_prompt, image_edit=image_edit)
     finally:
-        _busy.discard(key)
+        queue.pending -= 1
+        if queue.pending == 0 and _queues.get(key) is queue:
+            del _queues[key]
 
 
 @dataclass
@@ -169,6 +198,7 @@ class _Generation:
     key: str
     asker_id: int
     task: asyncio.Task | None = None
+    responder: StreamResponder | None = None
     stopped: bool = False
 
     def stop(self) -> None:
@@ -188,12 +218,16 @@ _running: dict[str, _Generation] = {}  # by scope key, for the private-chat draf
 
 async def _reply(
     message: Message, user_text: str, bot: Bot, repo: Repo, llm: LLMService, key: str, is_admin: bool,
-    attachment_message: Message | None = None,
+    attachment_message: Message | None = None, *, image_prompt: str | None = None, image_edit: bool = False,
 ) -> None:
-    active = await repo.get_active_model()
+    active = await (repo.get_image_model() if image_prompt is not None else repo.get_active_model())
     if active is None:
-        hint = "请用 /provider 添加接入配置并启用模型。" if is_admin else "请联系管理员。"
-        await message.reply(f"⚠️ 尚未配置 AI 模型，{hint}")
+        if image_prompt is not None:
+            hint = "请用 /image 配置有效的图片接入和模型。" if is_admin else "请联系管理员配置图片模型。"
+            await message.reply(f"⚠️ 独立图片模型未配置或已失效，{hint}")
+        else:
+            hint = "请用 /provider 添加接入配置并启用模型。" if is_admin else "请联系管理员。"
+            await message.reply(f"⚠️ 尚未配置 AI 模型，{hint}")
         return
 
     attachment = None
@@ -203,9 +237,18 @@ async def _reply(
         except AttachmentError as exc:
             await message.reply(f"⚠️ {exc}")
             return
+        if image_edit and attachment.image_data is None:
+            await message.reply("改图仅支持 JPG、PNG 或 WebP 图片，请重新发送或回复图片。")
+            return
         user_text += f"\n\n[用户上传了{attachment.label}]"
 
     settings = await repo.get_settings()
+    if image_prompt is None and active.api_format == "responses":
+        try:
+            settings.responses_image_model = await repo.responses_image_model(active.provider_id)
+        except ValueError:
+            await message.reply("⚠️ 当前 Responses 接入已失效或格式已更改，请重新选择模型。")
+            return
     session = await repo.get_or_create_session(key, settings.session_timeout_min)
     history = await repo.load_history(session.id, settings.history_limit)
     request_text = user_text
@@ -231,13 +274,25 @@ async def _reply(
         thread_id=thread_id,
         stop_markup=InlineKeyboardMarkup(inline_keyboard=[[stop_button]]),
     )
+    gen.responder = responder
     typing = asyncio.create_task(_keep_typing(bot, message.chat.id, thread_id))
     text = ""
     images: list[GeneratedImage] = []
 
     async def generate() -> None:
         nonlocal text
-        async for piece in llm.chat(active, messages, settings):
+        if image_prompt is not None:
+            # Show a stoppable preview before waiting for a potentially long image request.
+            action = "编辑" if image_edit else "生成"
+            await responder.push(f"正在{action}图片，请稍候。停止或超时后仍可能产生费用。")
+            if image_edit:
+                assert attachment is not None and attachment.image_data is not None and attachment.image_type is not None
+                pieces = llm.edit_image(active, image_prompt, attachment.image_data, attachment.image_type, settings)
+            else:
+                pieces = llm.generate_image(active, image_prompt, settings)
+        else:
+            pieces = llm.chat(active, messages, settings)
+        async for piece in pieces:
             typing.cancel()
             if isinstance(piece, GeneratedImage):
                 images.append(piece)
@@ -268,20 +323,22 @@ async def _reply(
             notice += f"\n\n<code>{html.escape(error.detail[:500])}</code>"
         if text:
             await responder.finish(text)
+        elif image_prompt is not None:
+            await responder.discard()
         await message.reply(notice)
         return
 
     if gen.stopped:
         await repo.log_request(key, active.model, "stopped")
         if not text:
-            await responder.finish("⏹ 已停止生成。")
+            await responder.finish("⏹ 已停止生成。上游仍可能完成并产生费用。" if image_prompt is not None else "⏹ 已停止生成。")
             return
         await responder.finish(f"{text}\n\n⏹ 已停止")
     else:
         photos = []
         if images:
             if not text or text == "正在生成图片，请稍候。":
-                text = "图片已生成。"
+                text = "图片已编辑。" if image_edit else "图片已生成。"
             caption, remainder = _photo_caption(text)
             for image in images:
                 try:
@@ -344,7 +401,7 @@ async def on_stop_button(query: CallbackQuery, callback_data: StopCb, is_admin: 
 async def on_draft_stopped(event: MessageGenerationStopped) -> None:
     """The user pressed the native stop button on a private-chat draft."""
     gen = _running.get(f"p:{event.chat.id}")
-    if gen is not None:
+    if gen is not None and gen.responder is not None and gen.responder.draft_id == event.draft_id:
         gen.stop()
 
 

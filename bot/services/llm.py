@@ -23,9 +23,9 @@ class GeneratedImage:
 
 
 def normalize_base_url(url: str) -> str:
-    """Accept `https://host`, `https://host/v1` or `https://host/v1/chat/completions`."""
+    """Accept a provider base URL or a supported complete API endpoint."""
     url = url.strip().rstrip("/")
-    for suffix in ("/chat/completions", "/completions", "/responses", "/messages"):
+    for suffix in ("/chat/completions", "/images/generations", "/images/edits", "/completions", "/responses", "/messages"):
         if url.endswith(suffix):
             url = url[: -len(suffix)]
             break
@@ -170,12 +170,100 @@ class LLMService:
             self._clients[key] = client
         return client
 
+    async def generate_image(
+        self, active: ActiveModel, prompt: str, settings: BotSettings
+    ) -> AsyncIterator[GeneratedImage]:
+        """Generate images once; a failed or invalid response may still be billed."""
+        from bot.services.chat_images import image_from_url
+
+        client = self._client(active.base_url, active.api_key).with_options(max_retries=0)
+        try:
+            response = await client.images.generate(
+                model=active.model, prompt=prompt, timeout=settings.request_timeout_s
+            )
+            data = response.data
+            if not isinstance(data, list) or not 1 <= len(data) <= 10:
+                raise LLMError("图片服务返回的图片数量无效，该次请求可能已计费。")
+            images = []
+            for item in data:
+                b64 = item.b64_json
+                url = item.url
+                if b64:
+                    image = image_from_url("data:image/png;base64," + b64)
+                elif url:
+                    image = image_from_url(url)
+                else:
+                    raise LLMError("图片服务返回的图片为空，该次请求可能已计费。")
+                images.append(GeneratedImage(image.data, prompt))
+            # Validate the complete response before yielding any partial results.
+            for image in images:
+                yield image
+        except openai.OpenAIError as exc:
+            err = _translate(exc)
+            # Upstream error text may echo the prompt, image data, URL or credentials.
+            raise LLMError(f"图片生成请求失败：{err.user_message}该请求可能已计费，请确认后再重试。", kind=err.kind) from None
+        except LLMError as exc:
+            if "可能已计费" in exc.user_message:
+                raise
+            raise LLMError("图片服务返回了无效图片，该次请求可能已计费，请确认后再重试。", kind=exc.kind) from None
+        except (AttributeError, TypeError, ValueError):
+            raise LLMError("图片服务返回了无效响应，该次请求可能已计费，请确认后再重试。") from None
+
+    async def edit_image(
+        self, active: ActiveModel, prompt: str, image: bytes, mime_type: str, settings: BotSettings
+    ) -> AsyncIterator[GeneratedImage]:
+        """Edit an in-memory image once; a failed or invalid response may still be billed."""
+        from bot.services.chat_images import image_from_url
+
+        client = self._client(active.base_url, active.api_key).with_options(max_retries=0)
+        # A multipart tuple supplies both a safe filename and the caller's MIME type
+        # without creating a temporary file or exposing the input in error messages.
+        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime_type, "bin")
+        try:
+            response = await client.images.edit(
+                model=active.model, prompt=prompt, image=(f"image.{extension}", image, mime_type),
+                timeout=settings.request_timeout_s,
+            )
+            data = response.data
+            if not isinstance(data, list) or not 1 <= len(data) <= 10:
+                raise LLMError("图片服务返回的图片数量无效，该次请求可能已计费。")
+            images = []
+            for item in data:
+                b64 = item.b64_json
+                url = item.url
+                if b64:
+                    result = image_from_url("data:image/png;base64," + b64)
+                elif url:
+                    result = image_from_url(url)
+                else:
+                    raise LLMError("图片服务返回的图片为空，该次请求可能已计费。")
+                images.append(GeneratedImage(result.data, prompt))
+            # Validate every result before exposing any part of a billed response.
+            for result in images:
+                yield result
+        except openai.OpenAIError as exc:
+            err = _translate(exc)
+            raise LLMError(f"图片编辑请求失败：{err.user_message}该请求可能已计费，请确认后再重试。", kind=err.kind) from None
+        except LLMError as exc:
+            if "可能已计费" in exc.user_message:
+                raise
+            raise LLMError("图片服务返回了无效图片，该次请求可能已计费，请确认后再重试。", kind=exc.kind) from None
+        except (AttributeError, TypeError, ValueError):
+            raise LLMError("图片服务返回了无效响应，该次请求可能已计费，请确认后再重试。") from None
+
     async def _anthropic_chat(self, active: ActiveModel, messages: list[dict], settings: BotSettings) -> AsyncIterator[str | GeneratedImage]:
         from bot.services.chat_images import MarkdownImages
 
         system, converted = _anthropic_input(messages)
         body = {"model": active.model, "messages": converted, "max_tokens": settings.max_tokens or 4096,
                 "temperature": min(settings.temperature, 1.0), "stream": settings.stream}
+        if active.reasoning_effort:
+            if active.reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
+                raise LLMError("Anthropic Messages 不支持当前思考等级；请在 /model 中选择兼容等级或恢复服务默认。")
+            body["thinking"] = {"type": "adaptive"}
+            body["output_config"] = {"effort": active.reasoning_effort}
+            # Adaptive thinking is incompatible with sampling temperature on some Claude models.
+            body.pop("temperature", None)
         if system:
             body["system"] = system
         headers = {"x-api-key": active.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
@@ -233,8 +321,16 @@ class LLMService:
             "store": False,
             "timeout": settings.request_timeout_s,
         }
+        if active.reasoning_effort:
+            if active.reasoning_effort == "max":
+                raise LLMError("Responses 不支持 max 思考等级；请在 /model 中选择兼容等级或恢复服务默认。")
+            params["reasoning"] = {"effort": active.reasoning_effort}
         if image_tool:
-            params["tools"] = [{"type": "image_generation"}]
+            tool = {"type": "image_generation"}
+            image_model = getattr(settings, "responses_image_model", "")
+            if image_model:
+                tool["model"] = image_model
+            params["tools"] = [tool]
         if settings.max_tokens:
             params["max_output_tokens"] = settings.max_tokens
         markdown = MarkdownImages()
@@ -300,7 +396,9 @@ class LLMService:
             log.warning("CPA Responses request failed (%s/%s): %s", active.provider_name, active.model, err.detail)
             if image_tool:
                 raise LLMError(f"CPA 出图请求失败：{err.user_message}该请求可能已计费，请确认后再重试。", err.detail, err.kind) from exc
-            raise LLMError(f"文件请求失败：{err.user_message}请确认模型和服务支持 Responses PDF 输入。", err.detail, err.kind) from exc
+            if any(isinstance(message.get("content"), list) for message in messages):
+                raise LLMError(f"文件请求失败：{err.user_message}请确认模型和服务支持此输入。", err.detail, err.kind) from exc
+            raise err from exc
 
     async def chat(
         self, active: ActiveModel, messages: list[dict], settings: BotSettings
@@ -329,6 +427,10 @@ class LLMService:
             "temperature": settings.temperature,
             "timeout": settings.request_timeout_s,
         }
+        if active.reasoning_effort:
+            if active.reasoning_effort == "max":
+                raise LLMError("Chat Completions 不支持 max 思考等级；请在 /model 中选择兼容等级或恢复服务默认。")
+            params["reasoning_effort"] = active.reasoning_effort
         if settings.max_tokens:
             params["max_tokens"] = settings.max_tokens
         if settings.chat_image_output:

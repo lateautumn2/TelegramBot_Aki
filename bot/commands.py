@@ -22,6 +22,7 @@ GROUP_COMMANDS = [
 ]
 ADMIN_COMMANDS = USER_COMMANDS + [
     BotCommand(command="model", description="切换模型"),
+    BotCommand(command="image", description="配置图片生成与编辑模型"),
     BotCommand(command="provider", description="管理接入配置（URL / Key / 模型）"),
     BotCommand(command="settings", description="参数配置"),
     BotCommand(command="status", description="运行状态"),

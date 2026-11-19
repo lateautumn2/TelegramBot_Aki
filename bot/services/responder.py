@@ -56,6 +56,11 @@ class StreamResponder:
         self._draft_id = next(_draft_ids)
         self._next_push = 0.0
 
+    @property
+    def draft_id(self) -> int | None:
+        """Identify the current native draft so stale stop events cannot stop a later reply."""
+        return self._draft_id if self.use_draft else None
+
     async def push(self, text: str) -> None:
         """Show partial text; calls inside the throttle interval are dropped."""
         now = time.monotonic()

@@ -32,6 +32,9 @@ class Attachment:
     label: str
     part: dict | None = None
     text: str = ""
+    # Raw bytes remain in memory only; image edits need a multipart upload.
+    image_data: bytes | None = None
+    image_type: str | None = None
 
 
 def _image_type(data: bytes) -> str | None:
@@ -85,7 +88,7 @@ def parse_attachment(filename: str, data: bytes, *, photo: bool = False) -> Atta
         if not image_type:
             raise AttachmentError("图片格式无效；目前支持 JPG、PNG 和 WebP。")
         encoded = base64.b64encode(data).decode("ascii")
-        return Attachment("图片", {"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{encoded}"}})
+        return Attachment("图片", {"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{encoded}"}}, image_data=data, image_type=image_type)
     if suffix == "pdf":
         if not data.startswith(b"%PDF-"):
             raise AttachmentError("PDF 文件格式无效。")

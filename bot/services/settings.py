@@ -15,6 +15,8 @@ class BotSettings:
     request_timeout_s: int = 120
     chat_image_output: bool = False  # Request image+text modalities from compatible chat gateways.
     current_model_id: int | None = None
+    # Request-scoped override, filled from the current Responses provider's configuration.
+    responses_image_model: str | None = None
 
     # "whitelist": only listed users/groups; "open": anyone may chat.
     access_mode: str = "whitelist"

@@ -9,7 +9,9 @@ from bot.services.context import scope_key
 
 USER_HELP = (
     "私聊：直接发送消息即可与 AI 对话，我会记住上下文。\n"
-    "群聊：@我、回复我的消息，或使用 /ask 提问。\n\n"
+    "群聊：@我、回复我的消息，或使用 /ask 提问。\n"
+    "发送「画图：画面描述」使用独立图片模型生成图片。\n"
+    "附图发送或回复图片并发送「改图：修改描述」编辑图片。\n\n"
     "/new — 开启新对话（清空上下文）\n"
     "/id — 查看你的 user_id 和当前 chat_id\n"
     "/help — 显示本帮助"
@@ -17,6 +19,7 @@ USER_HELP = (
 ADMIN_HELP = (
     "\n\n<b>管理员命令</b>\n"
     "/model [模型名] — 切换模型（对所有人生效）\n"
+    "/image — 配置独立图片模型和 Responses 图片工具模型（仅私聊）\n"
     "/provider — 管理接入配置：Base URL、API Key、启用的模型（仅私聊）\n"
     "/settings — 系统提示词、temperature 等参数（仅私聊）\n"
     "/status — 运行状态、今日请求数（仅私聊）\n"

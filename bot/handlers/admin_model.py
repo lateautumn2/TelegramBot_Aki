@@ -12,10 +12,17 @@ from bot.db.repo import Repo
 from bot.keyboards import nav_row
 
 PAGE_SIZE = 20
+# Per-protocol native values; not every model or gateway supports every level.
+_ALL_EFFORTS = (None, "none", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORTS = {
+    "chat_completions": (None, "none", "minimal", "low", "medium", "high", "xhigh"),
+    "responses": (None, "none", "minimal", "low", "medium", "high", "xhigh"),
+    "anthropic_messages": (None, "low", "medium", "high", "xhigh", "max"),
+}
 
 
 class ModelCb(CallbackData, prefix="mdl"):
-    action: str  # "set" | "page"
+    action: str  # "set" | "page" | "effort" | "level"
     id: int = 0
     page: int = 0
 
@@ -26,7 +33,8 @@ async def render_models(repo: Repo, page: int = 0) -> tuple[str, InlineKeyboardM
     if active is None:
         text = "⚠️ 尚未配置可用模型。请先用 /provider 添加接入配置并启用模型。"
     else:
-        text = f"当前模型：<b>{html.escape(active.model)}</b>（{html.escape(active.provider_name)}）"
+        text = (f"当前模型：<b>{html.escape(active.model)}</b>（{html.escape(active.provider_name)}）"
+                f"\n思考等级：<b>{html.escape(active.reasoning_effort or '服务默认')}</b>")
 
     # Flatten into rows: a provider header followed by its models, then paginate.
     rows: list[tuple[str, int | None]] = []
@@ -48,6 +56,8 @@ async def render_models(repo: Repo, page: int = 0) -> tuple[str, InlineKeyboardM
             builder.row(
                 InlineKeyboardButton(text=f"{mark}{caption}", callback_data=ModelCb(action="set", id=model_id).pack())
             )
+    if active is not None:
+        builder.row(InlineKeyboardButton(text="🧠 修改当前模型思考等级", callback_data=ModelCb(action="effort", id=active.model_id, page=page).pack()))
     if pages > 1:
         builder.row(*nav_row(page, pages, lambda p: ModelCb(action="page", page=p)))
         text += f"\n\n第 {page + 1}/{pages} 页"
@@ -73,6 +83,35 @@ async def cmd_model(message: Message, command: CommandObject, repo: Repo) -> Non
 
 
 async def on_model_button(query: CallbackQuery, callback_data: ModelCb, repo: Repo) -> None:
+    if callback_data.action in {"effort", "level"}:
+        model = await repo.get_model(callback_data.id)
+        if model is None:
+            await query.answer("该模型已被移除，请重新打开 /model", show_alert=True)
+            return
+        api_format = await repo.provider_format(model.provider_id)
+        levels = _EFFORTS.get(api_format, (None,))
+        if callback_data.action == "level":
+            if not 0 <= callback_data.page < len(_ALL_EFFORTS) or _ALL_EFFORTS[callback_data.page] not in levels:
+                await query.answer("菜单已过期，请重新打开 /model", show_alert=True)
+                return
+            await repo.set_model_effort(model.id, _ALL_EFFORTS[callback_data.page])
+        current = await repo.model_effort(model.id)
+        rows = [[InlineKeyboardButton(
+            text=f"{'✅' if level == current else '⬜'} {level or '服务默认'}",
+            callback_data=ModelCb(action="level", id=model.id, page=_ALL_EFFORTS.index(level)).pack(),
+        )] for level in levels]
+        rows.append([InlineKeyboardButton(text="« 返回模型列表", callback_data=ModelCb(action="page").pack())])
+        text = (f"🧠 <b>{html.escape(model.name)}</b> 的思考等级：{html.escape(current or '服务默认')}\n\n"
+                "仅适用于支持对应参数的模型和服务；不兼容时请改回服务默认。"
+                "更高等级可能增加耗时及费用。Anthropic 使用 adaptive thinking。")
+        if isinstance(query.message, Message):
+            try:
+                await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in exc.message:
+                    raise
+        await query.answer("已保存" if callback_data.action == "level" else None)
+        return
     notice = None
     page = callback_data.page
     if callback_data.action == "set":

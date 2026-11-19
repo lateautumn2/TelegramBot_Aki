@@ -2,6 +2,7 @@ from aiogram import Router
 
 from bot.handlers import (
     admin_acl,
+    admin_image,
     admin_model,
     admin_provider,
     admin_settings,
@@ -19,6 +20,7 @@ def build_router() -> Router:
         common.build(),
         admin_acl.build(),
         admin_model.build(),
+        admin_image.build(),
         admin_provider.build(),  # its FSM text steps must come before the chat catch-all
         admin_settings.build(),
         admin_status.build(),
