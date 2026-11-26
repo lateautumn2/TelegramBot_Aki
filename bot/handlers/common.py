@@ -8,10 +8,11 @@ from bot.services.acl import Role
 from bot.services.context import scope_key
 
 USER_HELP = (
-    "私聊：直接发送消息即可与 AI 对话，我会记住上下文。\n"
-    "群聊：@我、回复我的消息，或使用 /ask 提问。\n"
+    "私聊：直接发送文字、图片（支持多图相册）、文件或网页链接即可与 AI 对话，我会记住上下文。\n"
+    "群聊：@我、回复我的消息，或使用 /ask、/search 提问。\n"
     "发送「画图：画面描述」使用独立图片模型生成图片。\n"
     "附图发送或回复图片并发送「改图：修改描述」编辑图片。\n\n"
+    "/search &lt;问题&gt; — 联网搜索后回答\n"
     "/new — 开启新对话（清空上下文）\n"
     "/id — 查看你的 user_id 和当前 chat_id\n"
     "/help — 显示本帮助"

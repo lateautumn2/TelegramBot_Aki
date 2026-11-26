@@ -12,11 +12,13 @@ log = logging.getLogger(__name__)
 
 USER_COMMANDS = [
     BotCommand(command="new", description="开启新对话"),
+    BotCommand(command="search", description="联网搜索并回答"),
     BotCommand(command="help", description="使用帮助"),
     BotCommand(command="id", description="查看我的 ID"),
 ]
 GROUP_COMMANDS = [
     BotCommand(command="ask", description="向 AI 提问"),
+    BotCommand(command="search", description="联网搜索并回答"),
     BotCommand(command="new", description="开启新对话"),
     BotCommand(command="id", description="查看 ID"),
 ]

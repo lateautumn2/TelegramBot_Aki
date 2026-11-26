@@ -18,6 +18,7 @@ from bot.middlewares.auth import AccessMiddleware
 from bot.services.acl import AccessControl, Kind
 from bot.services.crypto import SecretBox
 from bot.services.llm import LLMService, normalize_base_url
+from bot.services.web import WebService
 
 log = logging.getLogger("bot")
 
@@ -52,8 +53,21 @@ async def bootstrap_access(acl: AccessControl, repo: Repo, config: Config) -> No
         )
 
 
-def build_dispatcher(config: Config, repo: Repo, llm: LLMService, acl: AccessControl) -> Dispatcher:
-    dp = Dispatcher(repo=repo, llm=llm, config=config, acl=acl, started_at=datetime.now())
+def build_dispatcher(
+    config: Config,
+    repo: Repo,
+    llm: LLMService,
+    acl: AccessControl,
+    web: WebService | None = None,
+) -> Dispatcher:
+    dp = Dispatcher(
+        repo=repo,
+        llm=llm,
+        web=web if web is not None else WebService(config.proxy_url),
+        config=config,
+        acl=acl,
+        started_at=datetime.now(),
+    )
     gate = AccessMiddleware(acl, repo)
     dp.message.middleware(gate)
     dp.callback_query.middleware(gate)
@@ -73,10 +87,11 @@ async def main() -> None:
     acl = AccessControl(repo, config.admin_ids)
     await bootstrap_access(acl, repo, config)
     llm = LLMService(config.proxy_url)
+    web = WebService(config.proxy_url)
 
     session = AiohttpSession(proxy=config.proxy_url) if config.proxy_url else None
     bot = Bot(config.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = build_dispatcher(config, repo, llm, acl)
+    dp = build_dispatcher(config, repo, llm, acl, web)
 
     try:
         me = await bot.get_me()
@@ -87,6 +102,7 @@ async def main() -> None:
         log.error("Telegram rejected BOT_TOKEN; check the token from @BotFather")
         raise SystemExit(1) from None
     finally:
+        await web.close()
         await llm.close()
         await repo.close()
         await bot.session.close()

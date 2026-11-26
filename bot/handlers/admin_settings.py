@@ -1,10 +1,11 @@
 """/settings: runtime parameters as a button menu."""
 
+import contextlib
 import html
 from dataclasses import dataclass
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
@@ -12,14 +13,16 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.db.repo import Repo
+from bot.services.crypto import mask_key
 from bot.services.settings import BotSettings
+from bot.services.web import validate_service_url
 
 
 @dataclass(frozen=True)
 class Spec:
     key: str
     label: str
-    kind: str  # text | int | float | bool | choice | multi
+    kind: str  # text | url | secret | int | float | bool | choice | multi
     min: float | None = None
     max: float | None = None
     choices: dict[str, str] | None = None
@@ -27,6 +30,15 @@ class Spec:
 
 
 TRIGGERS = {"mention": "@Bot", "reply": "回复 Bot", "command": "/ask"}
+SEARCH_MODES = {"off": "关闭", "command": "仅 /search", "auto": "自动联网"}
+SEARCH_ENGINES = {
+    "auto": "自动（原生优先）",
+    "native": "仅原生工具",
+    "duckduckgo": "DuckDuckGo",
+    "tavily": "Tavily",
+    "searxng": "SearXNG",
+}
+_UNDECRYPTABLE = object()
 
 SPECS = [
     Spec("system_prompt", "系统提示词", "text", max=4000, hint="发送 <code>-</code> 表示不使用系统提示词。"),
@@ -42,6 +54,12 @@ SPECS = [
     Spec("allow_whitelisted_user_in_any_group", "白名单用户可在未授权群使用", "bool"),
     Spec("leave_unauthorized_groups", "被陌生人拉进群时自动退群", "bool"),
     Spec("chat_image_output", "聊天模型图片输出", "bool", hint="开启后请求 image 和 text 输出，适用于支持 modalities 的聊天模型；关闭后仍可接收聊天返回的图片。"),
+    Spec("web_search_mode", "联网搜索模式", "choice", choices=SEARCH_MODES),
+    Spec("web_search_engine", "搜索引擎", "choice", choices=SEARCH_ENGINES),
+    Spec("web_search_max_results", "搜索结果条数", "int", 1, 10, hint="外部搜索返回的结果数（或 Anthropic 原生搜索最大次数）。"),
+    Spec("tavily_api_key", "Tavily API Key", "secret", max=256, hint="发送 <code>-</code> 清除；输入的消息会被立即删除并加密保存。"),
+    Spec("searxng_url", "SearXNG 地址", "url", max=500, hint="自建 SearXNG 根地址，例如 https://search.example.com；发送 <code>-</code> 清除。"),
+    Spec("url_summary", "自动抓取网页链接", "bool", hint="开启后自动抓取消息中的网页正文供 AI 总结（单次最多 3 个链接）。"),
 ]
 _DEFAULTS = BotSettings()
 
@@ -67,6 +85,15 @@ def display(spec: Spec, value: object) -> str:
         return spec.choices.get(value, str(value))
     if spec.kind == "multi":
         return "、".join(spec.choices[v] for v in spec.choices if v in value) or "全部关闭"
+    if spec.kind == "secret":
+        if value is _UNDECRYPTABLE:
+            return "⚠️ 无法解密"
+        return mask_key(str(value)) if value else "（未设置）"
+    if spec.kind == "url":
+        text = str(value or "")
+        if not text:
+            return "（未设置）"
+        return text if len(text) <= 24 else text[:24] + "…"
     if spec.key == "max_tokens" and not value:
         return "不限制"
     if spec.key == "session_timeout_min" and value == 0:
@@ -77,8 +104,26 @@ def display(spec: Spec, value: object) -> str:
     return str(value)
 
 
-def render_menu(settings: BotSettings) -> tuple[str, InlineKeyboardMarkup]:
-    rows = [[_btn(f"{spec.label}：{display(spec, getattr(settings, spec.key))}", action="open", i=i)]
+async def _load_secrets(repo: Repo) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for spec in SPECS:
+        if spec.kind != "secret":
+            continue
+        try:
+            result[spec.key] = await repo.get_secret_setting(spec.key)
+        except ValueError:
+            result[spec.key] = _UNDECRYPTABLE
+    return result
+
+
+def _value_of(spec: Spec, settings: BotSettings, secrets: dict[str, object] | None = None) -> object:
+    if spec.kind == "secret":
+        return (secrets or {}).get(spec.key, "")
+    return getattr(settings, spec.key)
+
+
+def render_menu(settings: BotSettings, secrets: dict[str, object] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    rows = [[_btn(f"{spec.label}：{display(spec, _value_of(spec, settings, secrets))}", action="open", i=i)]
             for i, spec in enumerate(SPECS)]
     text = "⚙️ <b>参数配置</b>\n修改后立即生效，重启不丢失。点击要修改的项："
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -108,7 +153,7 @@ async def _edit(query: CallbackQuery, text: str, markup: InlineKeyboardMarkup | 
 
 async def cmd_settings(message: Message, state: FSMContext, repo: Repo) -> None:
     await state.clear()
-    text, markup = render_menu(await repo.get_settings())
+    text, markup = render_menu(await repo.get_settings(), await _load_secrets(repo))
     await message.answer(text, reply_markup=markup)
 
 
@@ -122,15 +167,18 @@ async def on_settings_button(query: CallbackQuery, callback_data: SetCb, state: 
     notice, alert = None, False
 
     if action == "menu":
-        await _edit(query, *render_menu(settings))
+        await _edit(query, *render_menu(settings, await _load_secrets(repo)))
     elif action == "cancel":
         await state.clear()
-        await _edit(query, *render_menu(settings))
+        await _edit(query, *render_menu(settings, await _load_secrets(repo)))
     elif action == "reset":
         await state.clear()
-        await repo.set_setting(spec.key, getattr(_DEFAULTS, spec.key))
+        if spec.kind == "secret":
+            await repo.set_secret_setting(spec.key, "")
+        else:
+            await repo.set_setting(spec.key, getattr(_DEFAULTS, spec.key))
         notice = f"{spec.label} 已恢复默认"
-        await _edit(query, *render_menu(await repo.get_settings()))
+        await _edit(query, *render_menu(await repo.get_settings(), await _load_secrets(repo)))
     elif action == "multi":
         current = list(getattr(settings, spec.key))
         value = callback_data.value
@@ -140,7 +188,7 @@ async def on_settings_button(query: CallbackQuery, callback_data: SetCb, state: 
     elif spec.kind == "bool":
         await repo.set_setting(spec.key, not getattr(settings, spec.key))
         notice = f"{spec.label}：{'已开启' if not getattr(settings, spec.key) else '已关闭'}"
-        await _edit(query, *render_menu(await repo.get_settings()))
+        await _edit(query, *render_menu(await repo.get_settings(), await _load_secrets(repo)))
     elif spec.kind == "choice":
         keys = list(spec.choices)
         new = keys[(keys.index(getattr(settings, spec.key)) + 1) % len(keys)]
@@ -148,15 +196,21 @@ async def on_settings_button(query: CallbackQuery, callback_data: SetCb, state: 
         notice = f"{spec.label}：{spec.choices[new]}"
         if spec.key == "access_mode" and new == "open":
             notice, alert = "⚠️ 已切换为对所有人开放：任何人私聊或在任何群里都可以使用 Bot。", True
-        await _edit(query, *render_menu(await repo.get_settings()))
+        await _edit(query, *render_menu(await repo.get_settings(), await _load_secrets(repo)))
     elif spec.kind == "multi":
         await _edit(query, *render_multi(callback_data.i, settings))
     else:
         await state.set_state(SettingsForm.value)
         await state.update_data(setting=callback_data.i)
-        current = getattr(settings, spec.key)
-        shown = html.escape(str(current))[:3000] if current not in (None, "") else "（空）"
-        default = display(spec, getattr(_DEFAULTS, spec.key))
+        if spec.kind == "secret":
+            secrets = await _load_secrets(repo)
+            current = secrets.get(spec.key, "")
+            shown = html.escape(display(spec, current))
+            default = "（未设置）"
+        else:
+            current = getattr(settings, spec.key)
+            shown = html.escape(str(current))[:3000] if current not in (None, "") else "（空）"
+            default = display(spec, getattr(_DEFAULTS, spec.key))
         bounds = ""
         if spec.kind in ("int", "float"):
             bounds = f"\n范围：{spec.min:g} – {spec.max:g}"
@@ -171,7 +225,7 @@ async def on_settings_button(query: CallbackQuery, callback_data: SetCb, state: 
 
 
 def parse_value(spec: Spec, raw: str) -> object:
-    """Validate typed input for a text/number setting. Raises ValueError with a user-facing message."""
+    """Validate typed input for a text/url/secret/number setting. Raises ValueError with a user-facing message."""
     raw = raw.strip()
     if spec.kind == "text":
         if raw == "-":
@@ -179,6 +233,18 @@ def parse_value(spec: Spec, raw: str) -> object:
         if len(raw) > spec.max:
             raise ValueError(f"太长了，最多 {spec.max:g} 个字符。")
         return raw
+    if spec.kind == "secret":
+        if raw == "-":
+            return ""
+        if len(raw) > spec.max:
+            raise ValueError(f"太长了，最多 {spec.max:g} 个字符。")
+        return raw
+    if spec.kind == "url":
+        if raw == "-":
+            return ""
+        if len(raw) > spec.max:
+            raise ValueError(f"太长了，最多 {spec.max:g} 个字符。")
+        return validate_service_url(raw)
     try:
         value = int(raw) if spec.kind == "int" else float(raw)
     except ValueError:
@@ -196,15 +262,24 @@ async def on_value(message: Message, state: FSMContext, repo: Repo) -> None:
         await state.clear()
         return
     spec = SPECS[index]
+    if spec.kind == "secret":
+        with contextlib.suppress(TelegramAPIError):
+            await message.delete()
     try:
         value = parse_value(spec, message.text)
     except ValueError as exc:
-        await message.reply(f"{exc}\n发送 /cancel 取消。")
+        if spec.kind == "secret":
+            await message.answer(f"{exc}\n发送 /cancel 取消。")
+        else:
+            await message.reply(f"{exc}\n发送 /cancel 取消。")
         return
-    await repo.set_setting(spec.key, value)
+    if spec.kind == "secret":
+        await repo.set_secret_setting(spec.key, str(value))
+    else:
+        await repo.set_setting(spec.key, value)
     await state.clear()
     await message.answer(f"✅ {spec.label} 已更新为：{html.escape(display(spec, value))}")
-    text, markup = render_menu(await repo.get_settings())
+    text, markup = render_menu(await repo.get_settings(), await _load_secrets(repo))
     await message.answer(text, reply_markup=markup)
 
 

@@ -12,6 +12,8 @@ from aiogram import Bot
 from aiogram.types import Message
 
 MAX_BYTES = 10 * 1024 * 1024
+MAX_ALBUM_ITEMS = 10
+MAX_ALBUM_BYTES = 25 * 1024 * 1024
 MAX_DOCX_XML = 4 * 1024 * 1024
 MAX_TEXT = 30000
 
@@ -110,8 +112,8 @@ def parse_attachment(filename: str, data: bytes, *, photo: bool = False) -> Atta
     return Attachment(f"文件：{name}", text=text)
 
 
-async def load_attachment(bot: Bot, message: Message) -> Attachment:
-    if message.media_group_id:
+async def load_attachment(bot: Bot, message: Message, *, allow_media_group: bool = False) -> Attachment:
+    if message.media_group_id and not allow_media_group:
         raise AttachmentError("请一次发送一张图片或一个文件，暂不支持相册批量处理。")
     if message.photo:
         item = message.photo[-1]
@@ -132,3 +134,48 @@ async def load_attachment(bot: Bot, message: Message) -> Attachment:
         # Network transports may raise their own errors rather than TelegramAPIError.
         raise AttachmentError("下载附件失败，请稍后重试或重新上传。") from exc
     return parse_attachment(filename, buffer.getvalue(), photo=photo)
+
+
+async def load_attachments(bot: Bot, messages: list[Message]) -> list[Attachment]:
+    """Load one or more attachment messages (including multi-photo albums) with total bounds."""
+    if not messages:
+        raise AttachmentError("没有找到可读取的附件。")
+    if len(messages) > MAX_ALBUM_ITEMS:
+        raise AttachmentError(f"单次最多支持 {MAX_ALBUM_ITEMS} 个附件。")
+
+    declared_total = 0
+    for message in messages:
+        item = message.photo[-1] if message.photo else message.document
+        if item is None:
+            raise AttachmentError("没有找到可读取的附件。")
+        if item.file_size is not None:
+            if item.file_size > MAX_BYTES:
+                raise AttachmentError("附件过大，请发送不超过 10 MB 的文件。")
+            declared_total += item.file_size
+    if declared_total > MAX_ALBUM_BYTES:
+        raise AttachmentError("相册或附件总大小超过 25 MB，请分批发送。")
+
+    attachments: list[Attachment] = []
+    downloaded_total = 0
+    text_total = 0
+    for message in messages:
+        item = message.photo[-1] if message.photo else message.document
+        filename, is_photo = ("photo.jpg", True) if message.photo else (item.file_name or "附件", False)
+        buffer = _LimitedBuffer()
+        try:
+            await bot.download(item.file_id, destination=buffer)
+        except AttachmentError:
+            raise
+        except Exception as exc:
+            raise AttachmentError("下载附件失败，请稍后重试或重新上传。") from exc
+        data = buffer.getvalue()
+        downloaded_total += len(data)
+        if downloaded_total > MAX_ALBUM_BYTES:
+            raise AttachmentError("相册或附件总大小超过 25 MB，请分批发送。")
+        attachment = parse_attachment(filename, data, photo=is_photo)
+        if attachment.text:
+            text_total += len(attachment.text)
+            if text_total > MAX_TEXT:
+                raise AttachmentError("多个文件的文字总计超过 3 万字，请分批发送。")
+        attachments.append(attachment)
+    return attachments

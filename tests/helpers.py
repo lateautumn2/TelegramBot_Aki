@@ -28,6 +28,7 @@ from bot.config import Config
 from bot.db.repo import Repo
 from bot.services.acl import AccessControl
 from bot.services.llm import LLMError
+from bot.services.web import FailedPage, FetchedPage, SearchResult, WebError
 
 OWNER, ADMIN2, MEMBER, STRANGER = 1001, 1002, 2001, 3003
 GROUP, OTHER_GROUP = -100111, -100222
@@ -82,6 +83,7 @@ class FakeLLM:
         self.reply = "Hi **there**"
         self.error: LLMError | None = None
         self.calls: list[list[dict]] = []
+        self.call_settings: list = []
         self.models: list[str] | LLMError = ["m1", "m2", "gpt-x", "gpt-y"]
         self.probe_error: LLMError | None = None
         self.probes: list[tuple[str, str, str]] = []
@@ -90,6 +92,7 @@ class FakeLLM:
 
     async def chat(self, active, messages, settings):
         self.calls.append(messages)
+        self.call_settings.append(settings)
         if self.error:
             raise self.error
         for i, word in enumerate(self.reply.split(" ")):
@@ -112,9 +115,56 @@ class FakeLLM:
         return self.calls[-1][-1]["content"]
 
 
+class FakeWeb:
+    def __init__(self) -> None:
+        self.pages: dict[str, FetchedPage | FailedPage] = {}
+        self.fetch_calls: list[list[str]] = []
+        self.search_results: list[SearchResult] | WebError = [
+            SearchResult("Result One", "https://example.com/1", "Snippet one"),
+        ]
+        self.search_calls: list[dict] = []
+
+    async def fetch_urls(self, urls: list[str]) -> list[FetchedPage | FailedPage]:
+        self.fetch_calls.append(list(urls))
+        out: list[FetchedPage | FailedPage] = []
+        for url in urls:
+            if url in self.pages:
+                out.append(self.pages[url])
+            else:
+                out.append(FetchedPage(url=url, final_url=url, title="Example Page", text="Page body content"))
+        return out
+
+    async def search(
+        self,
+        query: str,
+        *,
+        engine: str = "duckduckgo",
+        max_results: int = 5,
+        tavily_api_key: str = "",
+        searxng_url: str = "",
+    ) -> list[SearchResult]:
+        self.search_calls.append(
+            dict(
+                query=query,
+                engine=engine,
+                max_results=max_results,
+                tavily_api_key=tavily_api_key,
+                searxng_url=searxng_url,
+            )
+        )
+        if isinstance(self.search_results, WebError):
+            raise self.search_results
+        return list(self.search_results[:max_results])
+
+    async def close(self) -> None:
+        pass
+
+
 class Harness:
-    def __init__(self, dp, bot, session: RecordingSession, llm: FakeLLM, repo: Repo, acl: AccessControl) -> None:
-        self.dp, self.bot, self.session, self.llm, self.repo, self.acl = dp, bot, session, llm, repo, acl
+    def __init__(
+        self, dp, bot, session: RecordingSession, llm: FakeLLM, repo: Repo, acl: AccessControl, web: FakeWeb | None = None
+    ) -> None:
+        self.dp, self.bot, self.session, self.llm, self.repo, self.acl, self.web = dp, bot, session, llm, repo, acl, web
         self._ids = count(1)
 
     def texts(self) -> list[str]:

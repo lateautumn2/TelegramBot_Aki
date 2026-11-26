@@ -14,9 +14,18 @@ class BotSettings:
     stream: bool = True
     request_timeout_s: int = 120
     chat_image_output: bool = False  # Request image+text modalities from compatible chat gateways.
+    # Web search: "off", "command" (/search only), or "auto" (every normal chat turn).
+    web_search_mode: str = "command"
+    # "auto" (native on Responses/Anthropic, external otherwise), "native", "duckduckgo", "tavily", "searxng".
+    web_search_engine: str = "auto"
+    web_search_max_results: int = 5
+    searxng_url: str = ""
+    # Automatically fetch and attach readable webpage text for URLs found in user messages.
+    url_summary: bool = True
     current_model_id: int | None = None
-    # Request-scoped override, filled from the current Responses provider's configuration.
+    # Request-scoped overrides, filled per turn before calling LLMService.
     responses_image_model: str | None = None
+    use_native_web_search: bool = False
 
     # "whitelist": only listed users/groups; "open": anyone may chat.
     access_mode: str = "whitelist"

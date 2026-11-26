@@ -77,6 +77,27 @@ class Repo:
             s.add(Setting(key=key, value_json="true"))
         return True
 
+    async def get_secret_setting(self, key: str) -> str:
+        """Read and decrypt an encrypted setting stored outside `BotSettings`."""
+        async with self._sessions() as s:
+            row = await s.get(Setting, f"_secret:{key}")
+            if row is None:
+                return ""
+            token = json.loads(row.value_json)
+        if not isinstance(token, str) or not token:
+            return ""
+        return self._secrets.decrypt(token)
+
+    async def set_secret_setting(self, key: str, value: str) -> None:
+        """Encrypt and persist a secret setting, or delete it when empty."""
+        db_key = f"_secret:{key}"
+        async with self._sessions.begin() as s:
+            if not value:
+                await s.execute(delete(Setting).where(Setting.key == db_key))
+            else:
+                encrypted = self._secrets.encrypt(value)
+                await s.merge(Setting(key=db_key, value_json=json.dumps(encrypted)))
+
     # ---- access control ----
 
     async def list_access(self) -> list[AccessEntry]:

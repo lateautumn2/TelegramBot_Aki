@@ -266,6 +266,9 @@ class LLMService:
             body.pop("temperature", None)
         if system:
             body["system"] = system
+        if settings.use_native_web_search:
+            max_uses = max(1, min(10, settings.web_search_max_results))
+            body["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}]
         headers = {"x-api-key": active.api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         url = normalize_base_url(active.base_url) + "/messages"
         client = self._client(active.base_url, active.api_key)._client
@@ -325,12 +328,17 @@ class LLMService:
             if active.reasoning_effort == "max":
                 raise LLMError("Responses 不支持 max 思考等级；请在 /model 中选择兼容等级或恢复服务默认。")
             params["reasoning"] = {"effort": active.reasoning_effort}
+        tools: list[dict] = []
         if image_tool:
             tool = {"type": "image_generation"}
             image_model = getattr(settings, "responses_image_model", "")
             if image_model:
                 tool["model"] = image_model
-            params["tools"] = [tool]
+            tools.append(tool)
+        if settings.use_native_web_search:
+            tools.append({"type": "web_search"})
+        if tools:
+            params["tools"] = tools
         if settings.max_tokens:
             params["max_output_tokens"] = settings.max_tokens
         markdown = MarkdownImages()
